@@ -3,13 +3,8 @@ name = "vim-niri-nav"
 version = "0.1.0"
 edition = "2021"
 
-[features]
-default = ["niri-ipc"]
-niri-ipc = ["dep:niri-ipc"]
-
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-niri-ipc = { version = "26.4.0", optional = true }
 nix = { version = "0.32", features = ["signal"] }
 rmpv = "1"
 
