@@ -55,16 +55,6 @@ programs.neovim.plugins = [
 ];
 ```
 
-#### niri IPC compatibility
-
-The binary communicates with niri directly via its IPC socket by default. If you are running a version of niri that is incompatible with the bundled `niri-ipc` crate, you can build the fallback version which shells out to `niri msg` instead:
-
-```nix
-inputs.vim-niri-nav.packages.${system}.default.override {
-  cargoExtraArgs = "--no-default-features";
-}
-```
-
 ### Manual
 
 Build the binary and place it on your `$PATH`:

@@ -1,8 +1,9 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -11,27 +12,21 @@ use std::time::Duration;
 mod args;
 use args::{Args, Direction, Modifier};
 use clap::Parser;
-
-#[cfg(feature = "niri-ipc")]
-use niri_ipc::socket::Socket;
-#[cfg(feature = "niri-ipc")]
-use niri_ipc::{Action, Request, Response};
 use rmpv::{decode, encode, Value};
 
 const MAX_ANCESTOR_DEPTH: u32 = 20;
 
-#[cfg(feature = "niri-ipc")]
 impl Direction {
-    fn niri_action(self, modifier: Option<Modifier>) -> Action {
+    fn niri_action(self, modifier: Option<Modifier>) -> &'static str {
         match (self, modifier) {
-            (Direction::Up, None) => Action::FocusWindowUp {},
-            (Direction::Up, Some(Modifier::Workspace)) => Action::FocusWindowOrWorkspaceUp {},
-            (Direction::Up, Some(Modifier::Monitor)) => Action::FocusWindowOrMonitorUp {},
-            (Direction::Down, None) => Action::FocusWindowDown {},
-            (Direction::Down, Some(Modifier::Workspace)) => Action::FocusWindowOrWorkspaceDown {},
-            (Direction::Down, Some(Modifier::Monitor)) => Action::FocusWindowOrMonitorDown {},
-            (Direction::Left, _) => Action::FocusColumnLeft {},
-            (Direction::Right, _) => Action::FocusColumnRight {},
+            (Direction::Up, None) => "FocusWindowUp",
+            (Direction::Up, Some(Modifier::Workspace)) => "FocusWindowOrWorkspaceUp",
+            (Direction::Up, Some(Modifier::Monitor)) => "FocusWindowOrMonitorUp",
+            (Direction::Down, None) => "FocusWindowDown",
+            (Direction::Down, Some(Modifier::Workspace)) => "FocusWindowOrWorkspaceDown",
+            (Direction::Down, Some(Modifier::Monitor)) => "FocusWindowOrMonitorDown",
+            (Direction::Left, _) => "FocusColumnLeft",
+            (Direction::Right, _) => "FocusColumnRight",
         }
     }
 }
@@ -44,16 +39,6 @@ impl fmt::Display for Direction {
             Direction::Left => "left",
             Direction::Right => "right",
         })
-    }
-}
-
-#[cfg(not(feature = "niri-ipc"))]
-impl Modifier {
-    fn as_niri_str(self) -> &'static str {
-        match self {
-            Modifier::Workspace => "or-workspace-",
-            Modifier::Monitor => "or-monitor-",
-        }
     }
 }
 
@@ -132,25 +117,23 @@ fn try_vim_nav(
         .unwrap_or(false)
 }
 
-#[cfg(feature = "niri-ipc")]
-fn focused_pid() -> Option<u32> {
-    let mut socket = Socket::connect().ok()?;
-    match socket.send(Request::FocusedWindow).ok()?.ok()? {
-        Response::FocusedWindow(w) => u32::try_from(w?.pid?).ok(),
-        _ => None,
-    }
+/// Sends one line of JSON to niri and returns its one-line reply.
+///
+/// Speaks the protocol directly, as the `niri-ipc` crate's Rust API changes between niri versions.
+fn niri_request(socket_path: impl AsRef<Path>, request: &str) -> Option<String> {
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+    Some(reply)
 }
 
-#[cfg(not(feature = "niri-ipc"))]
 fn focused_pid() -> Option<u32> {
-    let output = Command::new("niri")
-        .args(["msg", "--json", "focused-window"])
-        .output()
-        .ok()?;
-    parse_focused_pid(std::str::from_utf8(&output.stdout).ok()?)
+    let reply = niri_request(env::var_os("NIRI_SOCKET")?, r#""FocusedWindow""#)?;
+    parse_focused_pid(&reply)
 }
 
-#[cfg(not(feature = "niri-ipc"))]
 fn parse_focused_pid(json: &str) -> Option<u32> {
     let after = json.split("\"pid\":").nth(1)?;
     after
@@ -175,25 +158,12 @@ fn is_descendant(pid: u32, ancestor: u32) -> bool {
         .any(|p| p == ancestor)
 }
 
-#[cfg(feature = "niri-ipc")]
 fn niri_focus(direction: Direction, modifier: Option<Modifier>) {
-    let Ok(mut socket) = Socket::connect() else {
+    let Some(socket_path) = env::var_os("NIRI_SOCKET") else {
         return;
     };
-    let _ = socket.send(Request::Action(direction.niri_action(modifier)));
-}
-
-#[cfg(not(feature = "niri-ipc"))]
-fn niri_focus(direction: Direction, modifier: Option<Modifier>) {
-    let custom = modifier.map(Modifier::as_niri_str).unwrap_or("");
-    let action = match direction {
-        Direction::Up | Direction::Down => format!("focus-window-{custom}{direction}"),
-        Direction::Left | Direction::Right => format!("focus-column-{direction}"),
-    };
-    Command::new("niri")
-        .args(["msg", "action", &action])
-        .status()
-        .ok();
+    let action = direction.niri_action(modifier);
+    niri_request(socket_path, &format!(r#"{{"Action":{{"{action}":{{}}}}}}"#));
 }
 
 fn nvim_eval(socket_path: &str, expr: &str, timeout: Duration) -> Option<bool> {
@@ -253,7 +223,7 @@ fn vim_remote_expr(servername: &str, expr: &str, timeout: Duration) -> Option<bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn test_is_servername_file_valid() {
@@ -268,20 +238,17 @@ mod tests {
         assert!(!is_servername_file("VIM-niri-nav.123.servername"));
     }
 
-    #[cfg(not(feature = "niri-ipc"))]
     #[test]
     fn test_parse_focused_pid_valid() {
         let json = r#"{"id":1,"app_id":"alacritty","pid":12345}"#;
         assert_eq!(parse_focused_pid(json), Some(12345));
     }
 
-    #[cfg(not(feature = "niri-ipc"))]
     #[test]
     fn test_parse_focused_pid_with_spaces() {
         assert_eq!(parse_focused_pid(r#"{"pid": 99}"#), Some(99));
     }
 
-    #[cfg(not(feature = "niri-ipc"))]
     #[test]
     fn test_parse_focused_pid_missing() {
         assert_eq!(parse_focused_pid("{}"), None);
@@ -327,69 +294,56 @@ mod tests {
         assert_eq!(server_for_entry(entry, std::process::id()), None);
     }
 
-    #[cfg(feature = "niri-ipc")]
     #[test]
-    fn test_direction_niri_action_up() {
-        use niri_ipc::Action;
-        assert!(matches!(
-            Direction::Up.niri_action(None),
-            Action::FocusWindowUp {}
-        ));
-        assert!(matches!(
-            Direction::Up.niri_action(Some(Modifier::Workspace)),
-            Action::FocusWindowOrWorkspaceUp {}
-        ));
-        assert!(matches!(
-            Direction::Up.niri_action(Some(Modifier::Monitor)),
-            Action::FocusWindowOrMonitorUp {}
-        ));
+    fn test_parse_focused_pid_reply() {
+        let json = r#"{"Ok":{"FocusedWindow":{"id":5,"title":"\"pid\":1","pid":23857}}}"#;
+        assert_eq!(parse_focused_pid(json), Some(23857));
     }
 
-    #[cfg(feature = "niri-ipc")]
     #[test]
-    fn test_direction_niri_action_down() {
-        use niri_ipc::Action;
-        assert!(matches!(
-            Direction::Down.niri_action(None),
-            Action::FocusWindowDown {}
-        ));
-        assert!(matches!(
-            Direction::Down.niri_action(Some(Modifier::Workspace)),
-            Action::FocusWindowOrWorkspaceDown {}
-        ));
-        assert!(matches!(
-            Direction::Down.niri_action(Some(Modifier::Monitor)),
-            Action::FocusWindowOrMonitorDown {}
-        ));
+    fn test_parse_focused_pid_no_window() {
+        assert_eq!(parse_focused_pid(r#"{"Ok":{"FocusedWindow":null}}"#), None);
+        assert_eq!(
+            parse_focused_pid(r#"{"Ok":{"FocusedWindow":{"pid":null}}}"#),
+            None
+        );
     }
 
-    #[cfg(feature = "niri-ipc")]
     #[test]
-    fn test_direction_niri_action_left_right_ignore_modifier() {
-        use niri_ipc::Action;
-        assert!(matches!(
-            Direction::Left.niri_action(None),
-            Action::FocusColumnLeft {}
-        ));
-        assert!(matches!(
-            Direction::Left.niri_action(Some(Modifier::Monitor)),
-            Action::FocusColumnLeft {}
-        ));
-        assert!(matches!(
-            Direction::Left.niri_action(Some(Modifier::Workspace)),
-            Action::FocusColumnLeft {}
-        ));
-        assert!(matches!(
-            Direction::Right.niri_action(None),
-            Action::FocusColumnRight {}
-        ));
-        assert!(matches!(
-            Direction::Right.niri_action(Some(Modifier::Monitor)),
-            Action::FocusColumnRight {}
-        ));
-        assert!(matches!(
-            Direction::Right.niri_action(Some(Modifier::Workspace)),
-            Action::FocusColumnRight {}
-        ));
+    fn test_niri_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            stream.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+            request
+        });
+
+        let reply = niri_request(&path, r#""FocusedWindow""#);
+
+        assert_eq!(reply.as_deref(), Some("{\"Ok\":\"Handled\"}\n"));
+        assert_eq!(server.join().unwrap(), "\"FocusedWindow\"\n");
+    }
+
+    #[test]
+    fn test_direction_niri_action() {
+        use Direction::*;
+        use Modifier::*;
+        assert_eq!(Up.niri_action(None), "FocusWindowUp");
+        assert_eq!(Up.niri_action(Some(Workspace)), "FocusWindowOrWorkspaceUp");
+        assert_eq!(Up.niri_action(Some(Monitor)), "FocusWindowOrMonitorUp");
+        assert_eq!(Down.niri_action(None), "FocusWindowDown");
+        assert_eq!(
+            Down.niri_action(Some(Workspace)),
+            "FocusWindowOrWorkspaceDown"
+        );
+        assert_eq!(Down.niri_action(Some(Monitor)), "FocusWindowOrMonitorDown");
+        for modifier in [None, Some(Workspace), Some(Monitor)] {
+            assert_eq!(Left.niri_action(modifier), "FocusColumnLeft");
+            assert_eq!(Right.niri_action(modifier), "FocusColumnRight");
+        }
     }
 }
